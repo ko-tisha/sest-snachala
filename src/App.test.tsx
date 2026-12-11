@@ -54,6 +54,7 @@ describe('основные сценарии приложения', () => {
     const user = userEvent.setup();
     renderApp();
 
+    expect(screen.getByText(/Демо-вход: подойдут любое имя и пароль\. Аккаунт не защищён/)).toBeInTheDocument();
     await signIn(user);
 
     expect(screen.getByText('Анна')).toBeInTheDocument();
@@ -157,5 +158,97 @@ describe('основные сценарии приложения', () => {
     const restoredProduct = await screen.findByText('Молоко');
     const restoredCard = restoredProduct.closest('.product-card') as HTMLElement;
     expect(within(restoredCard).getByText('Съедено')).toBeInTheDocument();
+  });
+
+  it('предлагает перенос старого списка и переносит его только после подтверждения', async () => {
+    const user = userEvent.setup();
+    const legacyKey = 'eat-first:products:v1:local-demo';
+    const legacy = [{
+      id: 'legacy-milk',
+      name: 'Старое молоко',
+      category: 'Молочные',
+      expiresOn: '2026-12-20',
+      createdAt: '2026-12-01T12:00:00.000Z',
+      status: 'active',
+    }];
+    const legacyRaw = JSON.stringify(legacy);
+    window.localStorage.setItem(legacyKey, legacyRaw);
+    renderApp();
+    await signIn(user);
+
+    expect(await screen.findByText(/В браузере найден старый список/)).toBeInTheDocument();
+    expect(screen.queryByText('Старое молоко')).not.toBeInTheDocument();
+    expect(window.localStorage.getItem('eat-first:products:v1:user:%D0%B0%D0%BD%D0%BD%D0%B0')).toBeNull();
+    expect(window.localStorage.getItem(legacyKey)).toBe(legacyRaw);
+    expect(window.localStorage.getItem('eat-first:products:v1:legacy-owner')).toBeNull();
+
+    await user.click(screen.getByRole('button', { name: 'Перенести список' }));
+
+    expect(await screen.findByText('Старое молоко')).toBeInTheDocument();
+    expect(window.localStorage.getItem(legacyKey)).toBe(legacyRaw);
+    expect(window.localStorage.getItem('eat-first:products:v1:legacy-owner')).toBe('анна');
+  });
+
+  it('объединяет старый список с уже существующими продуктами профиля', async () => {
+    const user = userEvent.setup();
+    const legacyKey = 'eat-first:products:v1:local-demo';
+    const userKey = 'eat-first:products:v1:user:%D0%B0%D0%BD%D0%BD%D0%B0';
+    const legacy = [{
+      id: 'legacy-apple',
+      name: 'Старое яблоко',
+      category: 'Овощи/фрукты',
+      expiresOn: '2026-12-20',
+      createdAt: '2026-12-01T12:00:00.000Z',
+      status: 'active',
+    }];
+    const existing = [{
+      id: 'profile-bread',
+      name: 'Мой хлеб',
+      category: 'Бакалея',
+      expiresOn: '2026-12-20',
+      createdAt: '2026-12-02T12:00:00.000Z',
+      status: 'active',
+    }];
+    const legacyRaw = JSON.stringify(legacy);
+    window.localStorage.setItem(legacyKey, legacyRaw);
+    window.localStorage.setItem(userKey, JSON.stringify(existing));
+    renderApp();
+    await signIn(user);
+
+    expect(await screen.findByText('Мой хлеб')).toBeInTheDocument();
+    expect(screen.queryByText('Старое яблоко')).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Перенести список' }));
+
+    expect(await screen.findByText('Старое яблоко')).toBeInTheDocument();
+    expect(screen.getByText('Мой хлеб')).toBeInTheDocument();
+    expect(JSON.parse(window.localStorage.getItem(userKey) ?? '[]')).toHaveLength(2);
+    expect(window.localStorage.getItem(legacyKey)).toBe(legacyRaw);
+  });
+
+  it('позволяет отложить перенос старого списка без создания пустого профиля', async () => {
+    const user = userEvent.setup();
+    const legacyKey = 'eat-first:products:v1:local-demo';
+    const userKey = 'eat-first:products:v1:user:%D0%B0%D0%BD%D0%BD%D0%B0';
+    const legacyRaw = JSON.stringify([{
+      id: 'legacy-carrot',
+      name: 'Старая морковь',
+      category: 'Овощи/фрукты',
+      expiresOn: '2026-12-20',
+      createdAt: '2026-12-01T12:00:00.000Z',
+      status: 'active',
+    }]);
+    window.localStorage.setItem(legacyKey, legacyRaw);
+    renderApp();
+    await signIn(user);
+
+    await user.click(screen.getByRole('button', { name: 'Пока нет' }));
+
+    expect(screen.queryByText(/В браузере найден старый список/)).not.toBeInTheDocument();
+    expect(window.localStorage.getItem(userKey)).toBeNull();
+    expect(window.localStorage.getItem(legacyKey)).toBe(legacyRaw);
+
+    cleanup();
+    renderApp();
+    expect(await screen.findByText(/В браузере найден старый список/)).toBeInTheDocument();
   });
 });

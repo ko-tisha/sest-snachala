@@ -26,7 +26,12 @@ type Product = {
 type Filter = 'all' | 'urgent' | 'fresh' | 'eaten';
 type ProductForm = { name: string; category: Category | null; expiresOn: string };
 type Session = { username: string; normalizedUsername: string };
-type LoadedProducts = { products: Product[]; error: string | null; canSave: boolean };
+type LoadedProducts = {
+  products: Product[];
+  error: string | null;
+  canSave: boolean;
+  legacyProducts: Product[] | null;
+};
 
 const SESSION_KEY = 'eat-first:session:v1';
 const LEGACY_PRODUCTS_KEY = 'eat-first:products:v1:local-demo';
@@ -156,29 +161,39 @@ function loadProducts(username: string): LoadedProducts {
   const key = productsKey(username);
   try {
     const saved = window.localStorage.getItem(key);
+    let products: Product[] = [];
     if (saved !== null) {
       const parsed = parseProducts(saved);
-      return { ...parsed, canSave: !parsed.error };
+      if (parsed.error) return { ...parsed, canSave: false, legacyProducts: null };
+      products = parsed.products;
     }
 
     const legacy = window.localStorage.getItem(LEGACY_PRODUCTS_KEY);
-    if (legacy === null) return { products: [], error: null, canSave: true };
+    if (legacy === null) return { products, error: null, canSave: true, legacyProducts: null };
     const owner = window.localStorage.getItem(LEGACY_OWNER_KEY);
-    if (owner && owner !== username) return { products: [], error: null, canSave: true };
+    if (owner && owner !== username) return { products, error: null, canSave: true, legacyProducts: null };
 
-    const parsed = parseProducts(legacy);
-    if (parsed.error) return { ...parsed, canSave: false };
+    const parsedLegacy = parseProducts(legacy);
+    if (parsedLegacy.error) {
+      return { products, error: parsedLegacy.error, canSave: saved !== null, legacyProducts: null };
+    }
 
-    // Keep the first-stage key as a backup. Claim it before copying so a failed
-    // write can be retried by the same user without exposing the list to others.
-    if (!owner) window.localStorage.setItem(LEGACY_OWNER_KEY, username);
-    window.localStorage.setItem(key, legacy);
-    return { ...parsed, canSave: true };
+    // The old first-stage migration already assigned this list to this profile.
+    // Keep its source as a backup and do not ask to import it again.
+    const wasImported = owner === username && saved !== null
+      && parsedLegacy.products.every((legacyProduct) => products.some((product) => product.id === legacyProduct.id));
+    return {
+      products,
+      error: null,
+      canSave: true,
+      legacyProducts: wasImported ? null : parsedLegacy.products,
+    };
   } catch {
     return {
       products: [],
       error: 'Не удалось получить доступ к localStorage. Изменения не будут сохранены после перезагрузки.',
       canSave: false,
+      legacyProducts: null,
     };
   }
 }
@@ -247,7 +262,7 @@ function LoginScreen({
               />
               <Button type="submit" className="login-button" fullWidth>Войти <span aria-hidden="true">→</span></Button>
             </Stack>
-            <div className="demo-notice"><span aria-hidden="true">ℹ️</span> Это демонстрационный вход. Не используйте настоящий пароль.</div>
+            <div className="demo-notice"><span aria-hidden="true">ℹ️</span> Демо-вход: подойдут любое имя и пароль. Аккаунт не защищён — не вводите настоящие пароли и личные данные.</div>
           </Paper>
         </main>
         <footer className="footer"><span>🌱</span> Меньше забытых продуктов — больше заботы о себе</footer>
@@ -265,6 +280,8 @@ export default function App() {
   const [loadedFor, setLoadedFor] = useState<string | null>(null);
   const [canSaveProducts, setCanSaveProducts] = useState(true);
   const [storageError, setStorageError] = useState<string | null>(null);
+  const [pendingLegacyProducts, setPendingLegacyProducts] = useState<Product[] | null>(null);
+  const [legacyImportDismissed, setLegacyImportDismissed] = useState(false);
   const [filter, setFilter] = useState<Filter>('all');
   const [form, setForm] = useState<ProductForm>(initialForm);
   const [errors, setErrors] = useState<{ name?: string; category?: string; expiresOn?: string }>({});
@@ -276,6 +293,8 @@ export default function App() {
       setLoadedFor(null);
       setCanSaveProducts(true);
       setStorageError(null);
+      setPendingLegacyProducts(null);
+      setLegacyImportDismissed(false);
       return;
     }
     const key = productsKey(session.normalizedUsername);
@@ -285,17 +304,64 @@ export default function App() {
     setLoadedFor(key);
     setCanSaveProducts(result.canSave);
     setStorageError(result.error);
+    setPendingLegacyProducts(result.legacyProducts);
+    setLegacyImportDismissed(false);
   }, [session]);
 
   useEffect(() => {
     if (!session || !productsReady || loadedFor !== productsKey(session.normalizedUsername) || !canSaveProducts) return;
+    if (pendingLegacyProducts && products.length === 0) return;
     try {
       window.localStorage.setItem(productsKey(session.normalizedUsername), JSON.stringify(products));
       setStorageError(null);
     } catch {
       setStorageError('Не удалось сохранить список в localStorage. Проверьте настройки браузера.');
     }
-  }, [products, session, productsReady, loadedFor, canSaveProducts]);
+  }, [products, session, productsReady, loadedFor, canSaveProducts, pendingLegacyProducts]);
+
+  function importLegacyProducts() {
+    if (!session || !pendingLegacyProducts) return;
+    const key = productsKey(session.normalizedUsername);
+
+    try {
+      const currentRaw = window.localStorage.getItem(key);
+      const current = currentRaw === null ? { products: [], error: null } : parseProducts(currentRaw);
+      if (current.error) {
+        setStorageError(current.error);
+        setCanSaveProducts(false);
+        return;
+      }
+
+      const legacyRaw = window.localStorage.getItem(LEGACY_PRODUCTS_KEY);
+      const owner = window.localStorage.getItem(LEGACY_OWNER_KEY);
+      if (legacyRaw === null || (owner && owner !== session.normalizedUsername)) {
+        setPendingLegacyProducts(null);
+        return;
+      }
+
+      const legacy = parseProducts(legacyRaw);
+      if (legacy.error) {
+        setStorageError(legacy.error);
+        return;
+      }
+
+      const currentIds = new Set(current.products.map((product) => product.id));
+      const mergedProducts = [
+        ...current.products,
+        ...legacy.products.filter((product) => !currentIds.has(product.id)),
+      ];
+      window.localStorage.setItem(key, JSON.stringify(mergedProducts));
+      if (!owner) window.localStorage.setItem(LEGACY_OWNER_KEY, session.normalizedUsername);
+
+      setProducts(mergedProducts);
+      setCanSaveProducts(true);
+      setStorageError(null);
+      setPendingLegacyProducts(null);
+      setLegacyImportDismissed(false);
+    } catch {
+      setStorageError('Не удалось перенести старый список. Исходные данные не удалены — попробуйте ещё раз.');
+    }
+  }
 
   function login(username: string, password: string) {
     if (!username.trim() || !password.trim()) return;
@@ -309,6 +375,7 @@ export default function App() {
     setFilter('all');
     setForm(initialForm);
     setErrors({});
+    setLegacyImportDismissed(false);
     setSession(nextSession);
   }
 
@@ -322,6 +389,7 @@ export default function App() {
     setFilter('all');
     setForm(initialForm);
     setErrors({});
+    setLegacyImportDismissed(false);
     setSession(null);
   }
 
@@ -433,6 +501,21 @@ export default function App() {
           </section>
 
           {storageError && <Alert color="red" title="Проблема с сохранёнными данными" className="storage-alert">{storageError}</Alert>}
+
+          {pendingLegacyProducts && !legacyImportDismissed && (
+            <Alert color="yellow" title="Найден старый список" className="storage-alert">
+              <Stack gap="xs">
+                <Text>
+                  В браузере найден старый список: {pendingLegacyProducts.length} {pluralProducts(pendingLegacyProducts.length)}.
+                  Перенести его в профиль «{session.username}»? Исходный список останется без изменений.
+                </Text>
+                <div>
+                  <Button size="xs" onClick={importLegacyProducts}>Перенести список</Button>
+                  <Button size="xs" variant="default" ml="xs" onClick={() => setLegacyImportDismissed(true)}>Пока нет</Button>
+                </div>
+              </Stack>
+            </Alert>
+          )}
 
           <section className="workspace">
             <div className="list-column">
